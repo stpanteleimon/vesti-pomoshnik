@@ -122,6 +122,7 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
         run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; }
           pip install --quiet telethon cryptg
           python3 /tmp/helper.py run
       - name: Не дать GitHub усыпить помощника (раз в полтора месяца — отметка в репозитории)
