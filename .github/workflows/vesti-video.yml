@@ -1,0 +1,134 @@
+# «Вести Афона» — помощник для длинных видео (Папа 15.12.2026). Раз в 10 минут спрашивает наш сервер, нет ли в канале
+# видео больше 20 МБ, которые сайт ещё не может показать. Если есть — скачивает их тем же ботом (до 2 ГБ), делает лёгкую
+# копию и кладёт на Google Диск; на сайте видео начинает играть само. Ключи — в Settings → Secrets and variables → Actions:
+# TG_BOT_TOKEN (ключ бота), TG_API_ID и TG_API_HASH (с my.telegram.org). В журнал они не попадают.
+name: Вести Афона — длинные видео
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: vesti-video
+  cancel-in-progress: false
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Помощник
+        run: |
+          cat > /tmp/helper.py <<'PY'
+          # «Вести Афона» — помощник для длинных видео (Папа 15.12.2026).
+          # Бот через Bot API скачивает видео только до 20 МБ; беседы со старцами длиннее. Помощник входит тем же ботом,
+          # но через полный протокол Telegram (до 2 ГБ), делает лёгкую копию (короткая сторона до 720, H.264) и кладёт её
+          # на Google Диск через наш сервер «Вести Афона»: сервер даёт одноразовый адрес загрузки и отмечает видео готовым.
+          # Ключ к серверу выводится из ключа бота — отдельного пароля нет. Ключи — только в «Secrets» репозитория, в журнал не пишутся.
+          import os, sys, json, hashlib, subprocess, urllib.request, asyncio
+
+          API = os.environ.get('VESTI_API', 'https://script.google.com/macros/s/AKfycbwndp7VHHqVOCEn8ykkuDAhe1PmcvDJuIQ9IupyAxJ4yT1HkIzTQyDt6-Q7pBghPMk/exec')
+          TOKEN = os.environ.get('TG_BOT_TOKEN', '').strip()
+          if not TOKEN: sys.exit('Нет TG_BOT_TOKEN в Secrets репозитория')
+          KEY = hashlib.sha256(('vesti-helper:' + TOKEN).encode()).hexdigest()
+          print('::add-mask::' + KEY)
+
+          def call(op, **kw):
+              body = json.dumps(dict(kw, op=op, key=KEY)).encode()
+              req = urllib.request.Request(API, data=body, headers={'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=180) as r:
+                  return json.loads(r.read().decode())
+
+          def put(url, path):
+              size = os.path.getsize(path)
+              with open(path, 'rb') as f:
+                  req = urllib.request.Request(url, data=f, method='PUT', headers={'Content-Length': str(size), 'Content-Type': 'video/mp4'})
+                  with urllib.request.urlopen(req, timeout=3600) as r:
+                      return json.loads(r.read().decode())['id']
+
+          SCALE = "scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)'"
+          def shrink(src, dst):
+              subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?', '-vf', SCALE,
+                              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-maxrate', '1500k', '-bufsize', '3000k', '-pix_fmt', 'yuv420p',
+                              '-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-movflags', '+faststart', dst], check=True)
+
+          def need():
+              j = call('need')
+              if not j.get('ok'): sys.exit('Сервер не принял помощника: ' + str(j.get('error')))
+              items = j.get('items') or []
+              json.dump(j, open('need.json', 'w'))
+              print('длинных видео ждёт: %d · свободно на Диске: %s' % (len(items), ('%.1f ГБ' % (j['free'] / 1e9)) if j.get('free', -1) >= 0 else 'без предела'))
+              with open(os.environ.get('GITHUB_OUTPUT', '/dev/null'), 'a') as o: o.write('n=%d\n' % len(items))
+
+          async def run():
+              from telethon import TelegramClient
+              j = json.load(open('need.json')); items = j.get('items') or []; free = j.get('free', -1)
+              client = TelegramClient('vesti', int(os.environ['TG_API_ID'].strip()), os.environ['TG_API_HASH'].strip())
+              await client.start(bot_token=TOKEN)
+              try:
+                  ch = await client.get_entity('vestiafona')
+                  for it in items:
+                      m = it['m']
+                      try:
+                          msg = await client.get_messages(ch, ids=m)
+                          if not msg or not msg.media: raise RuntimeError('пост %d не найден в канале' % m)
+                          print('видео %d: скачиваю %.0f МБ…' % (m, (it.get('z') or 0) / 1e6), flush=True)
+                          await client.download_media(msg, file='in.mp4')
+                          print('видео %d: делаю лёгкую копию…' % m, flush=True)
+                          shrink('in.mp4', 'out.mp4')
+                          size = os.path.getsize('out.mp4')
+                          if 0 <= free < size + 500e6:
+                              print('видео %d: на Google Диске мало места (%.1f ГБ) — пропускаю' % (m, free / 1e9)); continue
+                          up = call('up', m=m, size=size)
+                          if not up.get('ok'): raise RuntimeError('сервер: ' + str(up.get('error')))
+                          fid = put(up['url'], 'out.mp4')
+                          d = call('done', m=m, f=fid)
+                          if not d.get('ok'): raise RuntimeError('сервер: ' + str(d.get('error')))
+                          free = free - size if free >= 0 else free
+                          print('видео %d: готово — %.0f МБ на Диске, на сайте играет' % (m, size / 1e6), flush=True)
+                      except Exception as e:
+                          print('видео %d: не вышло — %s' % (m, e), flush=True)
+                          try: call('fail', m=m, err=str(e)[:200])
+                          except Exception: pass
+                      finally:
+                          for f in ('in.mp4', 'out.mp4'):
+                              if os.path.exists(f): os.remove(f)
+              finally:
+                  await client.disconnect()
+
+          if __name__ == '__main__':
+              if sys.argv[1:] == ['need']: need()
+              elif sys.argv[1:] == ['run']: asyncio.run(run())
+              else: sys.exit('helper.py need | run')
+
+          PY
+      - name: Есть ли длинные видео
+        id: need
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: python3 /tmp/helper.py need
+      - name: Сеанс Telegram (чтобы бот не входил заново каждый раз)
+        if: steps.need.outputs.n != '0'
+        uses: actions/cache@v4
+        with:
+          path: vesti.session
+          key: tg-session-${{ github.run_id }}
+          restore-keys: tg-session-
+      - name: Скачать, сжать и положить на Диск
+        if: steps.need.outputs.n != '0'
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          pip install --quiet telethon cryptg
+          python3 /tmp/helper.py run
+      - name: Не дать GitHub усыпить помощника (раз в полтора месяца — отметка в репозитории)
+        run: |
+          last=$(git log -1 --format=%ct); now=$(date +%s)
+          if [ $((now - last)) -gt $((45 * 86400)) ]; then
+            date -u > .keepalive
+            git config user.name "vesti-pomoshnik"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .keepalive && git commit -m "помощник жив" && git push
+          fi
