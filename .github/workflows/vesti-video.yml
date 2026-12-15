@@ -1,38 +1,52 @@
-# «Вести Афона» — помощник для длинных видео (Папа 15.12.2026). Раз в 10 минут спрашивает наш сервер, нет ли в канале
-# видео больше 20 МБ, которые сайт ещё не может показать. Если есть — скачивает их тем же ботом (до 2 ГБ), делает лёгкую
-# копию и кладёт на Google Диск; на сайте видео начинает играть само. Ключи — в Settings → Secrets and variables → Actions:
-# TG_BOT_TOKEN (ключ бота), TG_API_ID и TG_API_HASH (с my.telegram.org). В журнал они не попадают.
-name: Вести Афона — длинные видео
+# «Вести Афона» — помощник для видео (Папа 15.12.2026; v2 — 15.12, 10:48: «видео — только на GitHub, и не надо так сжимать»).
+# Раз в 10 минут спрашивает наш сервер, какие видео канала сайт ещё не показывает. Скачивает их тем же ботом (до 2 ГБ) и кладёт
+# в этот репозиторий КАК ЕСТЬ: до 90 МБ — одним файлом, больше — кусочками (без пережатия). Репозиторий открыт как сайт
+# (Settings → Pages → Source: GitHub Actions) по адресу stpanteleimon.gr/vesti-pomoshnik/ — сайт монастыря играет видео оттуда.
+# Ключи — в Settings → Secrets and variables → Actions: TG_BOT_TOKEN, TG_API_ID, TG_API_HASH. В журнал они не попадают.
+name: Вести Афона — видео
 on:
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
+  pages: write
+  id-token: write
 concurrency:
   group: vesti-video
   cancel-in-progress: false
 jobs:
   video:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
+    outputs:
+      r: ${{ steps.run.outputs.r || '0' }}
+      ready: ${{ steps.run.outputs.ready || '[]' }}
     steps:
       - uses: actions/checkout@v4
+        with:          # сами видео сюда не скачиваем — только список (их могут быть сотни мегабайт)
+          filter: blob:none
+          sparse-checkout: .github
       - name: Помощник
         run: |
           cat > /tmp/helper.py <<'PY'
-          # «Вести Афона» — помощник для длинных видео (Папа 15.12.2026).
-          # Бот через Bot API скачивает видео только до 20 МБ; беседы со старцами длиннее. Помощник входит тем же ботом,
-          # но через полный протокол Telegram (до 2 ГБ), делает лёгкую копию (короткая сторона до 720, H.264) и кладёт её
-          # на Google Диск через наш сервер «Вести Афона»: сервер даёт одноразовый адрес загрузки и отмечает видео готовым.
-          # Ключ к серверу выводится из ключа бота — отдельного пароля нет. Ключи — только в «Secrets» репозитория, в журнал не пишутся.
-          import os, sys, json, hashlib, subprocess, urllib.request, asyncio
+          # «Вести Афона» — помощник для видео (Папа 15.12.2026; v2 — 15.12, 10:48: «видео — только на GitHub, и не надо так сжимать»).
+          # Бот через полный протокол Telegram скачивает видео из канала (до 2 ГБ) и кладёт его в этот репозиторий КАК ЕСТЬ:
+          #   • до 90 МБ — одним файлом v/<номер>.mp4 (только «быстрый старт», без пережатия);
+          #   • больше — кусочками по ~6 с (v/<номер>/i.m3u8 + куски) тоже без пережатия: у GitHub предел 100 МБ на файл.
+          #   Пережимаем только то, что браузеры не играют (не H.264, например HEVC с iPhone) — с высоким качеством (CRF 20).
+          # Репозиторий открыт как сайт (GitHub Pages) по адресу stpanteleimon.gr/<репозиторий>/ — сайт берёт видео оттуда своим проигрывателем.
+          # Когда видео опубликовано — сообщаем серверу «Вести Афона» (doPost). Ключ к серверу выводится из ключа бота — отдельного пароля нет.
+          import os, sys, json, hashlib, subprocess, urllib.request, asyncio, time, shutil, glob
 
           API = os.environ.get('VESTI_API', 'https://script.google.com/macros/s/AKfycbwndp7VHHqVOCEn8ykkuDAhe1PmcvDJuIQ9IupyAxJ4yT1HkIzTQyDt6-Q7pBghPMk/exec')
+          SITE = os.environ.get('VESTI_SITE', 'https://stpanteleimon.gr')
+          REPO = (os.environ.get('GITHUB_REPOSITORY', 'stpanteleimon/vesti-pomoshnik').split('/') + [''])[1]
+          ONE = int(os.environ.get('VESTI_ONE', 90 * 1000 * 1000))   # до стольких байт — одним файлом
+          LIMIT = 950 * 1000 * 1000       # у GitHub Pages сайт до 1 ГБ — дальше не кладём (нужен второй склад)
           TOKEN = os.environ.get('TG_BOT_TOKEN', '').strip()
-          if not TOKEN: sys.exit('Нет TG_BOT_TOKEN в Secrets репозитория')
-          KEY = hashlib.sha256(('vesti-helper:' + TOKEN).encode()).hexdigest()
-          print('::add-mask::' + KEY)
+          KEY = hashlib.sha256(('vesti-helper:' + TOKEN).encode()).hexdigest() if TOKEN else ''
+          if KEY: print('::add-mask::' + KEY)
 
           def call(op, **kw):
               body = json.dumps(dict(kw, op=op, key=KEY)).encode()
@@ -40,70 +54,138 @@ jobs:
               with urllib.request.urlopen(req, timeout=180) as r:
                   return json.loads(r.read().decode())
 
-          def put(url, path):
-              size = os.path.getsize(path)
-              with open(path, 'rb') as f:
-                  req = urllib.request.Request(url, data=f, method='PUT', headers={'Content-Length': str(size), 'Content-Type': 'video/mp4'})
-                  with urllib.request.urlopen(req, timeout=3600) as r:
-                      return json.loads(r.read().decode())['id']
+          def sh(*a, **kw): return subprocess.run(list(a), check=True, **kw)
+          def git(*a): return sh('git', *a)
+          def du(path):
+              return sum(os.path.getsize(f) for f in glob.glob(path + '/**', recursive=True) if os.path.isfile(f)) if os.path.isdir(path) else 0
+          def tree():
+              """что уже лежит в репозитории (без скачивания самих видео): {путь: байты}"""
+              r = subprocess.run(['git', 'ls-tree', '-r', '-l', 'HEAD'], capture_output=True, text=True)
+              out = {}
+              for line in r.stdout.splitlines():
+                  meta, _, path = line.partition('\t'); parts = meta.split()
+                  if len(parts) >= 4 and parts[3].isdigit(): out[path] = int(parts[3])
+              return out
+          def used(T): return sum(z for p, z in T.items() if p.startswith('v/')) + du('v')
 
-          SCALE = "scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)'"
-          def shrink(src, dst):
-              subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?', '-vf', SCALE,
-                              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-maxrate', '1500k', '-bufsize', '3000k', '-pix_fmt', 'yuv420p',
-                              '-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-movflags', '+faststart', dst], check=True)
+          def probe(f):
+              j = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', f], capture_output=True, text=True, check=True).stdout)
+              v = [s for s in j['streams'] if s.get('codec_type') == 'video']; a = [s for s in j['streams'] if s.get('codec_type') == 'audio']
+              return {'v': v[0]['codec_name'] if v else '', 'pix': v[0].get('pix_fmt', '') if v else '', 'a': a[0]['codec_name'] if a else '',
+                      'w': int(v[0].get('width') or 0) if v else 0, 'h': int(v[0].get('height') or 0) if v else 0}
+
+          def prepare(src, m):
+              """готовит видео в папке v/: возвращает путь для сайта (v/13.mp4 или v/13/i.m3u8)"""
+              p = probe(src)
+              ok_v = p['v'] == 'h264' and p['pix'] in ('yuv420p', 'yuvj420p', '')
+              ok_a = p['a'] in ('aac', '', 'mp3')
+              print('  кодеки: видео %s %s %dx%d, звук %s' % (p['v'], p['pix'], p['w'], p['h'], p['a'] or 'нет'), flush=True)
+              if ok_v and ok_a:
+                  mid = src   # браузеры играют как есть — не трогаем
+              else:   # пережимаем бережно: H.264 высокого качества, размер тот же (короткая сторона не больше 1080)
+                  print('  браузеры этот кодек не все играют — перевожу в H.264 (качество высокое, CRF 20)…', flush=True)
+                  mid = 'conv.mp4'
+                  sc = "scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)'"
+                  sh('ffmpeg', '-v', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?', '-vf', sc, '-c:v', 'libx264', '-preset', 'medium', '-crf', '20',
+                     '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', mid)
+              os.makedirs('v', exist_ok=True)
+              if os.path.getsize(mid) <= ONE:
+                  out = 'v/%d.mp4' % m
+                  sh('ffmpeg', '-v', 'error', '-y', '-i', mid, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-movflags', '+faststart', out)
+                  return out
+              d = 'v/%d' % m
+              if os.path.isdir(d): shutil.rmtree(d)
+              os.makedirs(d)
+              sh('ffmpeg', '-v', 'error', '-y', '-i', mid, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-f', 'hls', '-hls_time', '6', '-hls_playlist_type', 'vod',
+                 '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4', '-hls_segment_filename', d + '/%04d.m4s', d + '/i.m3u8')
+              big = max(os.path.getsize(f) for f in glob.glob(d + '/*'))
+              if big > 95 * 1000 * 1000: raise RuntimeError('кусок больше 95 МБ — GitHub не примет')
+              return d + '/i.m3u8'
+
+          def published(path, wait):
+              url = '%s/%s/%s' % (SITE, REPO, path)
+              t0 = time.time()
+              while True:
+                  try:
+                      req = urllib.request.Request(url, method='HEAD')
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          if r.status == 200: return True
+                  except Exception: pass
+                  if time.time() - t0 > wait: return False
+                  time.sleep(20)
 
           def need():
+              if not KEY: sys.exit('Нет TG_BOT_TOKEN в Secrets репозитория')
               j = call('need')
               if not j.get('ok'): sys.exit('Сервер не принял помощника: ' + str(j.get('error')))
               items = j.get('items') or []
-              json.dump(j, open('need.json', 'w'))
-              print('длинных видео ждёт: %d · свободно на Диске: %s' % (len(items), ('%.1f ГБ' % (j['free'] / 1e9)) if j.get('free', -1) >= 0 else 'без предела'))
+              json.dump(j, open('/tmp/need.json', 'w'))
+              print('видео ждёт: %d · занято на GitHub: %.0f МБ из ~1000' % (len(items), used(tree()) / 1e6))
               with open(os.environ.get('GITHUB_OUTPUT', '/dev/null'), 'a') as o: o.write('n=%d\n' % len(items))
+
+          def commit(msg):
+              git('config', 'user.name', 'vesti-pomoshnik'); git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com')
+              if not os.path.exists('.nojekyll'): open('.nojekyll', 'w').close()
+              git('add', '--sparse', '-A', *[f for f in ('v', '.nojekyll', 'hls.min.js') if os.path.exists(f)])   # видео в рабочую папку не скачиваем (sparse)
+              if subprocess.run(['git', 'diff', '--cached', '--quiet']).returncode == 0: return False
+              git('commit', '-q', '-m', msg); git('push', '-q'); return True
 
           async def run():
               from telethon import TelegramClient
-              j = json.load(open('need.json')); items = j.get('items') or []; free = j.get('free', -1)
+              items = (json.load(open('/tmp/need.json')).get('items')) or []
               client = TelegramClient('vesti', int(os.environ['TG_API_ID'].strip()), os.environ['TG_API_HASH'].strip())
               await client.start(bot_token=TOKEN)
+              ready = []   # (m, путь, размер) — уже в репозитории, ждут публикации
+              T = tree()
               try:
                   ch = await client.get_entity('vestiafona')
                   for it in items:
                       m = it['m']
+                      have = [p for p in ('v/%d.mp4' % m, 'v/%d/i.m3u8' % m) if p in T]
+                      if have:   # уже лежит (прошлый раз не дождались публикации) — только опубликовать и сообщить серверу
+                          ready.append((m, have[0], sum(z for p, z in T.items() if p == have[0] or p.startswith('v/%d/' % m)))); continue
                       try:
+                          z = it.get('z') or 0
+                          if used(T) + z > LIMIT: raise RuntimeError('на GitHub кончилось место (~1 ГБ) — нужен второй склад')
                           msg = await client.get_messages(ch, ids=m)
                           if not msg or not msg.media: raise RuntimeError('пост %d не найден в канале' % m)
-                          print('видео %d: скачиваю %.0f МБ…' % (m, (it.get('z') or 0) / 1e6), flush=True)
+                          print('видео %d: скачиваю %.0f МБ…' % (m, z / 1e6), flush=True)
                           await client.download_media(msg, file='in.mp4')
-                          print('видео %d: делаю лёгкую копию…' % m, flush=True)
-                          shrink('in.mp4', 'out.mp4')
-                          size = os.path.getsize('out.mp4')
-                          if 0 <= free < size + 500e6:
-                              print('видео %d: на Google Диске мало места (%.1f ГБ) — пропускаю' % (m, free / 1e9)); continue
-                          up = call('up', m=m, size=size)
-                          if not up.get('ok'): raise RuntimeError('сервер: ' + str(up.get('error')))
-                          fid = put(up['url'], 'out.mp4')
-                          d = call('done', m=m, f=fid)
-                          if not d.get('ok'): raise RuntimeError('сервер: ' + str(d.get('error')))
-                          free = free - size if free >= 0 else free
-                          print('видео %d: готово — %.0f МБ на Диске, на сайте играет' % (m, size / 1e6), flush=True)
+                          path = prepare('in.mp4', m)
+                          size = du('v/%d' % m) if path.endswith('.m3u8') else os.path.getsize(path)
+                          print('видео %d: %s, %.0f МБ%s' % (m, path, size / 1e6, ' (кусочками)' if path.endswith('.m3u8') else ''), flush=True)
+                          ready.append((m, path, size))
                       except Exception as e:
                           print('видео %d: не вышло — %s' % (m, e), flush=True)
                           try: call('fail', m=m, err=str(e)[:200])
                           except Exception: pass
                       finally:
-                          for f in ('in.mp4', 'out.mp4'):
+                          for f in ('in.mp4', 'conv.mp4'):
                               if os.path.exists(f): os.remove(f)
               finally:
                   await client.disconnect()
+              if ready and not commit('видео: ' + ', '.join(str(m) for m, _, _ in ready)): pass
+              out = [{'m': m, 'g': '%s/%s' % (REPO, path), 'z': size} for m, path, size in ready]
+              print('положено на GitHub: %d — дальше публикация сайта (GitHub Pages)' % len(out) if out else 'нового нет', flush=True)
+              with open(os.environ.get('GITHUB_OUTPUT', '/dev/null'), 'a') as o: o.write('r=%d\nready=%s\n' % (len(out), json.dumps(out)))
+
+          def report():
+              """после публикации: проверить, что сайт отдаёт видео, и сообщить серверу"""
+              for it in json.loads(os.environ.get('READY') or '[]'):
+                  path = it['g'].split('/', 1)[1]
+                  if not published(path, 600):
+                      print('видео %d: сайт ещё не отдаёт %s — сообщу в следующий раз' % (it['m'], path), flush=True); continue
+                  d = call('done', m=it['m'], g=it['g'], gz=it['z'])
+                  print('видео %d: %s' % (it['m'], 'готово — на сайте играет' if d.get('ok') else 'сервер: ' + str(d.get('error'))), flush=True)
 
           if __name__ == '__main__':
               if sys.argv[1:] == ['need']: need()
               elif sys.argv[1:] == ['run']: asyncio.run(run())
-              else: sys.exit('helper.py need | run')
+              elif sys.argv[1:] == ['report']: report()
+              else: sys.exit('helper.py need | run | report')
 
           PY
-      - name: Есть ли длинные видео
+      - name: Есть ли новые видео
         id: need
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -115,7 +197,8 @@ jobs:
           path: vesti.session
           key: tg-session-${{ github.run_id }}
           restore-keys: tg-session-
-      - name: Скачать, сжать и положить на Диск
+      - name: Скачать и положить на GitHub (без пережатия)
+        id: run
         if: steps.need.outputs.n != '0'
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -124,12 +207,196 @@ jobs:
         run: |
           command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; }
           pip install --quiet telethon cryptg
+          [ -f hls.min.js ] || ( cd /tmp && npm pack hls.js@1.7.5 --silent >/dev/null && tar xzf hls.js-1.7.5.tgz && cp package/dist/hls.min.js "$GITHUB_WORKSPACE/" )
           python3 /tmp/helper.py run
       - name: Не дать GitHub усыпить помощника (раз в полтора месяца — отметка в репозитории)
         run: |
+          git pull -q --ff-only || true
           last=$(git log -1 --format=%ct); now=$(date +%s)
           if [ $((now - last)) -gt $((45 * 86400)) ]; then
             date -u > .keepalive
             git config user.name "vesti-pomoshnik"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add .keepalive && git commit -m "помощник жив" && git push
           fi
+  # опубликовать репозиторий как сайт (только когда есть новое видео)
+  deploy:
+    needs: video
+    if: needs.video.outputs.r != '0'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - uses: actions/deploy-pages@v4
+  # сайт отдаёт видео — сообщить серверу «Вести Афона»: на сайте оно начинает играть
+  report:
+    needs: [video, deploy]
+    if: needs.video.outputs.r != '0'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Сообщить серверу
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          READY: ${{ needs.video.outputs.ready }}
+        run: |
+          cat > /tmp/helper.py <<'PY'
+          # «Вести Афона» — помощник для видео (Папа 15.12.2026; v2 — 15.12, 10:48: «видео — только на GitHub, и не надо так сжимать»).
+          # Бот через полный протокол Telegram скачивает видео из канала (до 2 ГБ) и кладёт его в этот репозиторий КАК ЕСТЬ:
+          #   • до 90 МБ — одним файлом v/<номер>.mp4 (только «быстрый старт», без пережатия);
+          #   • больше — кусочками по ~6 с (v/<номер>/i.m3u8 + куски) тоже без пережатия: у GitHub предел 100 МБ на файл.
+          #   Пережимаем только то, что браузеры не играют (не H.264, например HEVC с iPhone) — с высоким качеством (CRF 20).
+          # Репозиторий открыт как сайт (GitHub Pages) по адресу stpanteleimon.gr/<репозиторий>/ — сайт берёт видео оттуда своим проигрывателем.
+          # Когда видео опубликовано — сообщаем серверу «Вести Афона» (doPost). Ключ к серверу выводится из ключа бота — отдельного пароля нет.
+          import os, sys, json, hashlib, subprocess, urllib.request, asyncio, time, shutil, glob
+
+          API = os.environ.get('VESTI_API', 'https://script.google.com/macros/s/AKfycbwndp7VHHqVOCEn8ykkuDAhe1PmcvDJuIQ9IupyAxJ4yT1HkIzTQyDt6-Q7pBghPMk/exec')
+          SITE = os.environ.get('VESTI_SITE', 'https://stpanteleimon.gr')
+          REPO = (os.environ.get('GITHUB_REPOSITORY', 'stpanteleimon/vesti-pomoshnik').split('/') + [''])[1]
+          ONE = int(os.environ.get('VESTI_ONE', 90 * 1000 * 1000))   # до стольких байт — одним файлом
+          LIMIT = 950 * 1000 * 1000       # у GitHub Pages сайт до 1 ГБ — дальше не кладём (нужен второй склад)
+          TOKEN = os.environ.get('TG_BOT_TOKEN', '').strip()
+          KEY = hashlib.sha256(('vesti-helper:' + TOKEN).encode()).hexdigest() if TOKEN else ''
+          if KEY: print('::add-mask::' + KEY)
+
+          def call(op, **kw):
+              body = json.dumps(dict(kw, op=op, key=KEY)).encode()
+              req = urllib.request.Request(API, data=body, headers={'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=180) as r:
+                  return json.loads(r.read().decode())
+
+          def sh(*a, **kw): return subprocess.run(list(a), check=True, **kw)
+          def git(*a): return sh('git', *a)
+          def du(path):
+              return sum(os.path.getsize(f) for f in glob.glob(path + '/**', recursive=True) if os.path.isfile(f)) if os.path.isdir(path) else 0
+          def tree():
+              """что уже лежит в репозитории (без скачивания самих видео): {путь: байты}"""
+              r = subprocess.run(['git', 'ls-tree', '-r', '-l', 'HEAD'], capture_output=True, text=True)
+              out = {}
+              for line in r.stdout.splitlines():
+                  meta, _, path = line.partition('\t'); parts = meta.split()
+                  if len(parts) >= 4 and parts[3].isdigit(): out[path] = int(parts[3])
+              return out
+          def used(T): return sum(z for p, z in T.items() if p.startswith('v/')) + du('v')
+
+          def probe(f):
+              j = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', f], capture_output=True, text=True, check=True).stdout)
+              v = [s for s in j['streams'] if s.get('codec_type') == 'video']; a = [s for s in j['streams'] if s.get('codec_type') == 'audio']
+              return {'v': v[0]['codec_name'] if v else '', 'pix': v[0].get('pix_fmt', '') if v else '', 'a': a[0]['codec_name'] if a else '',
+                      'w': int(v[0].get('width') or 0) if v else 0, 'h': int(v[0].get('height') or 0) if v else 0}
+
+          def prepare(src, m):
+              """готовит видео в папке v/: возвращает путь для сайта (v/13.mp4 или v/13/i.m3u8)"""
+              p = probe(src)
+              ok_v = p['v'] == 'h264' and p['pix'] in ('yuv420p', 'yuvj420p', '')
+              ok_a = p['a'] in ('aac', '', 'mp3')
+              print('  кодеки: видео %s %s %dx%d, звук %s' % (p['v'], p['pix'], p['w'], p['h'], p['a'] or 'нет'), flush=True)
+              if ok_v and ok_a:
+                  mid = src   # браузеры играют как есть — не трогаем
+              else:   # пережимаем бережно: H.264 высокого качества, размер тот же (короткая сторона не больше 1080)
+                  print('  браузеры этот кодек не все играют — перевожу в H.264 (качество высокое, CRF 20)…', flush=True)
+                  mid = 'conv.mp4'
+                  sc = "scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)'"
+                  sh('ffmpeg', '-v', 'error', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?', '-vf', sc, '-c:v', 'libx264', '-preset', 'medium', '-crf', '20',
+                     '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', mid)
+              os.makedirs('v', exist_ok=True)
+              if os.path.getsize(mid) <= ONE:
+                  out = 'v/%d.mp4' % m
+                  sh('ffmpeg', '-v', 'error', '-y', '-i', mid, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-movflags', '+faststart', out)
+                  return out
+              d = 'v/%d' % m
+              if os.path.isdir(d): shutil.rmtree(d)
+              os.makedirs(d)
+              sh('ffmpeg', '-v', 'error', '-y', '-i', mid, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-f', 'hls', '-hls_time', '6', '-hls_playlist_type', 'vod',
+                 '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4', '-hls_segment_filename', d + '/%04d.m4s', d + '/i.m3u8')
+              big = max(os.path.getsize(f) for f in glob.glob(d + '/*'))
+              if big > 95 * 1000 * 1000: raise RuntimeError('кусок больше 95 МБ — GitHub не примет')
+              return d + '/i.m3u8'
+
+          def published(path, wait):
+              url = '%s/%s/%s' % (SITE, REPO, path)
+              t0 = time.time()
+              while True:
+                  try:
+                      req = urllib.request.Request(url, method='HEAD')
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          if r.status == 200: return True
+                  except Exception: pass
+                  if time.time() - t0 > wait: return False
+                  time.sleep(20)
+
+          def need():
+              if not KEY: sys.exit('Нет TG_BOT_TOKEN в Secrets репозитория')
+              j = call('need')
+              if not j.get('ok'): sys.exit('Сервер не принял помощника: ' + str(j.get('error')))
+              items = j.get('items') or []
+              json.dump(j, open('/tmp/need.json', 'w'))
+              print('видео ждёт: %d · занято на GitHub: %.0f МБ из ~1000' % (len(items), used(tree()) / 1e6))
+              with open(os.environ.get('GITHUB_OUTPUT', '/dev/null'), 'a') as o: o.write('n=%d\n' % len(items))
+
+          def commit(msg):
+              git('config', 'user.name', 'vesti-pomoshnik'); git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com')
+              if not os.path.exists('.nojekyll'): open('.nojekyll', 'w').close()
+              git('add', '--sparse', '-A', *[f for f in ('v', '.nojekyll', 'hls.min.js') if os.path.exists(f)])   # видео в рабочую папку не скачиваем (sparse)
+              if subprocess.run(['git', 'diff', '--cached', '--quiet']).returncode == 0: return False
+              git('commit', '-q', '-m', msg); git('push', '-q'); return True
+
+          async def run():
+              from telethon import TelegramClient
+              items = (json.load(open('/tmp/need.json')).get('items')) or []
+              client = TelegramClient('vesti', int(os.environ['TG_API_ID'].strip()), os.environ['TG_API_HASH'].strip())
+              await client.start(bot_token=TOKEN)
+              ready = []   # (m, путь, размер) — уже в репозитории, ждут публикации
+              T = tree()
+              try:
+                  ch = await client.get_entity('vestiafona')
+                  for it in items:
+                      m = it['m']
+                      have = [p for p in ('v/%d.mp4' % m, 'v/%d/i.m3u8' % m) if p in T]
+                      if have:   # уже лежит (прошлый раз не дождались публикации) — только опубликовать и сообщить серверу
+                          ready.append((m, have[0], sum(z for p, z in T.items() if p == have[0] or p.startswith('v/%d/' % m)))); continue
+                      try:
+                          z = it.get('z') or 0
+                          if used(T) + z > LIMIT: raise RuntimeError('на GitHub кончилось место (~1 ГБ) — нужен второй склад')
+                          msg = await client.get_messages(ch, ids=m)
+                          if not msg or not msg.media: raise RuntimeError('пост %d не найден в канале' % m)
+                          print('видео %d: скачиваю %.0f МБ…' % (m, z / 1e6), flush=True)
+                          await client.download_media(msg, file='in.mp4')
+                          path = prepare('in.mp4', m)
+                          size = du('v/%d' % m) if path.endswith('.m3u8') else os.path.getsize(path)
+                          print('видео %d: %s, %.0f МБ%s' % (m, path, size / 1e6, ' (кусочками)' if path.endswith('.m3u8') else ''), flush=True)
+                          ready.append((m, path, size))
+                      except Exception as e:
+                          print('видео %d: не вышло — %s' % (m, e), flush=True)
+                          try: call('fail', m=m, err=str(e)[:200])
+                          except Exception: pass
+                      finally:
+                          for f in ('in.mp4', 'conv.mp4'):
+                              if os.path.exists(f): os.remove(f)
+              finally:
+                  await client.disconnect()
+              if ready and not commit('видео: ' + ', '.join(str(m) for m, _, _ in ready)): pass
+              out = [{'m': m, 'g': '%s/%s' % (REPO, path), 'z': size} for m, path, size in ready]
+              print('положено на GitHub: %d — дальше публикация сайта (GitHub Pages)' % len(out) if out else 'нового нет', flush=True)
+              with open(os.environ.get('GITHUB_OUTPUT', '/dev/null'), 'a') as o: o.write('r=%d\nready=%s\n' % (len(out), json.dumps(out)))
+
+          def report():
+              """после публикации: проверить, что сайт отдаёт видео, и сообщить серверу"""
+              for it in json.loads(os.environ.get('READY') or '[]'):
+                  path = it['g'].split('/', 1)[1]
+                  if not published(path, 600):
+                      print('видео %d: сайт ещё не отдаёт %s — сообщу в следующий раз' % (it['m'], path), flush=True); continue
+                  d = call('done', m=it['m'], g=it['g'], gz=it['z'])
+                  print('видео %d: %s' % (it['m'], 'готово — на сайте играет' if d.get('ok') else 'сервер: ' + str(d.get('error'))), flush=True)
+
+          if __name__ == '__main__':
+              if sys.argv[1:] == ['need']: need()
+              elif sys.argv[1:] == ['run']: asyncio.run(run())
+              elif sys.argv[1:] == ['report']: report()
+              else: sys.exit('helper.py need | run | report')
+
+          PY
+          python3 /tmp/helper.py report
